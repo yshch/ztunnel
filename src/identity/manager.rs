@@ -583,6 +583,7 @@ fn push_increase<TKey: Hash + Eq, TPriority: Ord>(
 /// SecretManager provides a wrapper around a CaClient with caching.
 #[derive(Clone)]
 pub struct SecretManager {
+    trust_bundle: Option<Arc<tls::trust_bundle::TrustBundleManager>>,
     worker: Arc<Worker>,
     // Channel to which worker requests are sent. A Fetch key must have an entry in the
     // worker's certs map, which is where the result is read from. A Forget key was
@@ -610,7 +611,11 @@ impl SecretManager {
             cfg.ca_headers.vec.clone(),
         )
         .await?;
-        Ok(Self::new_with_client(caclient))
+        let mut manager = Self::new_with_client(caclient);
+        if let Some(path) = &cfg.workload_trust_bundle_path {
+            manager.trust_bundle = Some(tls::trust_bundle::TrustBundleManager::new(path.clone())?);
+        }
+        Ok(manager)
     }
 
     pub fn new_with_client<C: 'static + CaClientTrait>(client: C) -> Self {
@@ -632,6 +637,7 @@ impl SecretManager {
         let (worker, handle) = Worker::new(client, rx, cfg);
         (
             Self {
+                trust_bundle: None,
                 worker,
                 requests: tx,
             },
@@ -695,7 +701,7 @@ impl SecretManager {
                 res = rx.changed() => match res {
                     Ok(()) => match *rx.borrow() {
                         CertState::Unavailable(ref err) => return Err(err.to_owned()),
-                        CertState::Available(ref certs) => return Ok(certs.to_owned()),
+                        CertState::Available(ref certs) => return Ok(self.effective_certificate(certs)),
                         // Another call bumped up the priority, but still fetching the first
                         // certificate.
                         CertState::Initializing(_) => (),
@@ -784,12 +790,29 @@ impl SecretManager {
         }
     }
 
+    fn effective_certificate(
+        &self,
+        cert: &Arc<tls::WorkloadCertificate>,
+    ) -> Arc<tls::WorkloadCertificate> {
+        match &self.trust_bundle {
+            Some(manager) => cert.with_trust_bundle(manager.bundle()),
+            None => cert.clone(),
+        }
+    }
+
     // TODO(qfel): It would be much nicer to have something like map_certs returning an iterator,
     // but due to locking that would require a self-referential type.
     pub async fn collect_certs<R>(&self, f: impl Fn(&CacheKey, &CertState) -> R) -> Vec<R> {
         let mut ret = Vec::new();
         for (key, chan) in self.worker.certs.lock().await.iter() {
-            ret.push(f(key, &chan.rx.borrow()));
+            let state = chan.rx.borrow();
+            match &*state {
+                CertState::Available(cert) => ret.push(f(
+                    key,
+                    &CertState::Available(self.effective_certificate(cert)),
+                )),
+                _ => ret.push(f(key, &state)),
+            }
         }
         ret
     }
@@ -1021,6 +1044,52 @@ mod tests {
             caclient,
             secret_manager: Arc::new(secret_manager),
         }
+    }
+
+    #[tokio::test]
+    async fn trust_reload_reuses_cached_certificate() {
+        let client = MockCaClient::new(caclient::mock::ClientConfig {
+            cert_lifetime: std::time::Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.pem");
+        let bundle = tls::trust_bundle::TrustBundleManager::new(path.clone()).unwrap();
+        let mut manager = SecretManager::new_with_client(client.clone());
+        manager.trust_bundle = Some(bundle);
+        let identity = identity("cached");
+        let before = manager.fetch_certificate(&identity).await.unwrap();
+        std::fs::write(&path, tls::mock::TEST_ROOT2).unwrap();
+        let after = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let cert = manager.fetch_certificate(&identity).await.unwrap();
+                if cert.roots.len() > before.roots.len() {
+                    break cert;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(before.cert.der, after.cert.der);
+        assert_eq!(client.fetches().await.len(), 1);
+        assert!(Arc::ptr_eq(
+            &after,
+            &manager.fetch_certificate(&identity).await.unwrap()
+        ));
+        std::fs::write(path, b"").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let cert = manager.fetch_certificate(&identity).await.unwrap();
+                if Arc::ptr_eq(&before, &cert) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.fetches().await.len(), 1);
     }
 
     fn identity(name: &str) -> Identity {

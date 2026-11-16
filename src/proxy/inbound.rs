@@ -88,10 +88,6 @@ impl Inbound {
 
     pub async fn run(self) {
         let pi = self.pi.clone();
-        let acceptor = InboundCertProvider {
-            local_workload: self.pi.local_workload_information.clone(),
-            crl_manager: self.pi.crl_manager.clone(),
-        };
 
         // Safety: we set nodelay directly in tls_server, so it is safe to convert to a normal listener.
         // Although, that is *after* the TLS handshake; in theory we may get some benefits to setting it earlier.
@@ -114,7 +110,12 @@ impl Inbound {
                 let force_shutdown = force_shutdown.clone();
                 let pi = self.pi.clone();
                 let dst = to_canonical(raw_socket.local_addr().expect("local_addr available"));
-                let acceptor = crate::tls::InboundAcceptor::new(acceptor.clone());
+                let roots = Arc::new(std::sync::Mutex::new(None));
+                let acceptor = crate::tls::InboundAcceptor::new(InboundCertProvider {
+                    local_workload: pi.local_workload_information.clone(),
+                    crl_manager: pi.crl_manager.clone(),
+                    roots: roots.clone(),
+                });
 
                 let socket_labels = metrics::SocketLabels {
                     reporter: Reporter::destination,
@@ -150,7 +151,8 @@ impl Inbound {
                     debug!(%conn, "accepted connection");
                     let cfg = pi.cfg.clone();
                     // Enforce CRL revocation on this existing connection when a CRL is configured
-                    let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
+                    let roots = roots.lock().unwrap().clone();
+                    let revocation = Self::build_revocation(&pi, ssl, src_identity, roots);
                     let request_handler = move |req| {
                         let id = Self::extract_traceparent(&req);
                         let peer = conn.src;
@@ -195,32 +197,29 @@ impl Inbound {
         .await
     }
 
-    /// Builds this connection's CRL revocation state, or `None` when CRL enforcement is disabled.
-    /// Kept as its own `async fn` (and boxed at the call site) so the `fetch_certificate` await
-    /// doesn't grow the size of the caller's future.
-    async fn build_revocation(
+    /// Use the same roots that verified the handshake.
+    fn build_revocation(
         pi: &ProxyInputs,
         ssl: &CommonState,
         peer_identity: Option<Identity>,
+        roots: Option<Arc<rustls::RootCertStore>>,
     ) -> Option<crate::tls::revocation::RevocationHandle> {
         let crl_manager = pi.crl_manager.as_ref()?;
-        match pi.local_workload_information.fetch_certificate().await {
-            Ok(cert) => Some(crl_manager.register(
-                crate::tls::revocation::ConnRegistration::from_conn(
-                    ssl,
-                    peer_identity,
-                    cert.root_store(),
-                    webpki::KeyUsage::client_auth(),
-                    crate::proxy::metrics::Reporter::destination,
-                ),
+        let Some(roots) = roots else {
+            warn!("missing handshake root store for CRL revocation enforcement");
+            pi.metrics
+                .record_crl_untracked_connection(crate::proxy::metrics::Reporter::destination);
+            return None;
+        };
+        Some(
+            crl_manager.register(crate::tls::revocation::ConnRegistration::from_conn(
+                ssl,
+                peer_identity,
+                roots,
+                webpki::KeyUsage::client_auth(),
+                crate::proxy::metrics::Reporter::destination,
             )),
-            Err(e) => {
-                warn!("failed to fetch certificate for CRL revocation enforcement: {e}");
-                pi.metrics
-                    .record_crl_untracked_connection(crate::proxy::metrics::Reporter::destination);
-                None
-            }
-        }
+        )
     }
 
     fn extract_traceparent(req: &H2Request) -> TraceParent {
@@ -758,6 +757,7 @@ impl InboundFlagError {
 struct InboundCertProvider {
     local_workload: Arc<LocalWorkloadInformation>,
     crl_manager: Option<Arc<tls::crl::CrlManager>>,
+    roots: Arc<std::sync::Mutex<Option<Arc<rustls::RootCertStore>>>>,
 }
 
 #[async_trait::async_trait]
@@ -768,7 +768,9 @@ impl crate::tls::ServerCertProvider for InboundCertProvider {
             "fetching cert"
         );
         let cert = self.local_workload.fetch_certificate().await?;
-        Ok(Arc::new(cert.server_config(self.crl_manager.clone())?))
+        let config = cert.server_config(self.crl_manager.clone())?;
+        *self.roots.lock().unwrap() = Some(cert.root_store());
+        Ok(Arc::new(config))
     }
 }
 

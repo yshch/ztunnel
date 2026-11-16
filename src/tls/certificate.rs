@@ -26,7 +26,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -56,8 +56,15 @@ pub struct WorkloadCertificate {
 
     /// precomputed roots. This is used for verification
     root_store: Arc<RootCertStore>,
-    /// original roots, used for debugging
+    /// peer trust anchors, used for debugging
     pub roots: Vec<Certificate>,
+    effective: RwLock<Option<EffectiveCertificate>>,
+}
+
+#[derive(Debug)]
+struct EffectiveCertificate {
+    bundle: Arc<crate::tls::trust_bundle::Bundle>,
+    certificate: Arc<WorkloadCertificate>,
 }
 
 pub fn certificate_from_connection(conn: &CommonState) -> X509Result<'_, X509Certificate<'_>> {
@@ -206,7 +213,7 @@ pub fn parse_cert(cert: Vec<u8>) -> Result<Certificate, Error> {
     Ok(Certificate { der, expiry })
 }
 
-fn parse_cert_multi(cert: &[u8]) -> Result<Vec<Certificate>, Error> {
+pub(super) fn parse_cert_multi(cert: &[u8]) -> Result<Vec<Certificate>, Error> {
     // Iterate over all recognised sections (not just certificates) so that unexpected content,
     // such as a private key in a root bundle, is rejected rather than silently skipped.
     <(SectionKind, Vec<u8>)>::pem_slice_iter(cert)
@@ -244,7 +251,12 @@ impl WorkloadCertificate {
                 "no root certificate present".to_string(),
             ));
         };
-        let roots = parse_cert_multi(raw_root)?;
+        let mut roots = Vec::new();
+        for root in parse_cert_multi(raw_root)? {
+            if !roots.iter().any(|r: &Certificate| r.der == root.der) {
+                roots.push(root);
+            }
+        }
         let chain = chain[..cmp::max(0, chain.len() - 1)]
             .iter()
             .map(|x| x.to_vec())
@@ -264,7 +276,56 @@ impl WorkloadCertificate {
             private_key: key,
             roots,
             root_store: Arc::new(roots_store),
+            effective: RwLock::new(None),
         })
+    }
+
+    pub(crate) fn with_trust_bundle(
+        self: &Arc<Self>,
+        bundle: Arc<crate::tls::trust_bundle::Bundle>,
+    ) -> Arc<Self> {
+        if bundle.roots.is_empty() {
+            let has_cached = self.effective.read().unwrap().is_some();
+            if has_cached {
+                *self.effective.write().unwrap() = None;
+            }
+            return self.clone();
+        }
+        {
+            let cached = self.effective.read().unwrap();
+            if let Some(previous) = cached.as_ref()
+                && Arc::ptr_eq(&previous.bundle, &bundle)
+            {
+                return previous.certificate.clone();
+            }
+        }
+        let mut cached = self.effective.write().unwrap();
+        if let Some(previous) = cached.as_ref()
+            && Arc::ptr_eq(&previous.bundle, &bundle)
+        {
+            return previous.certificate.clone();
+        }
+        let mut roots: Vec<Certificate> = Vec::new();
+        for root in self.roots.iter().chain(&bundle.roots) {
+            if !roots.iter().any(|r| r.der == root.der) {
+                roots.push(root.clone());
+            }
+        }
+        let mut root_store = RootCertStore::empty();
+        root_store.add_parsable_certificates(roots.iter().map(|r| r.der.clone()));
+        let cert = Arc::new(Self {
+            cert: self.cert.clone(),
+            chain: self.chain.clone(),
+            private_key: self.private_key.clone_key(),
+            roots,
+            root_store: Arc::new(root_store),
+            effective: RwLock::new(None),
+        });
+        *cached = Some(EffectiveCertificate {
+            bundle,
+            certificate: cert.clone(),
+        });
+        cert
     }
 
     pub fn identity(&self) -> Option<Identity> {

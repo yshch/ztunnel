@@ -93,6 +93,7 @@ const HTTP2_FRAME_SIZE: &str = "HTTP2_FRAME_SIZE";
 const UNSTABLE_ENABLE_SOCKS5: &str = "UNSTABLE_ENABLE_SOCKS5";
 
 const CRL_PATH: &str = "CRL_PATH";
+const WORKLOAD_TRUST_BUNDLE_PATH: &str = "WORKLOAD_TRUST_BUNDLE_PATH";
 
 const DEFAULT_WORKER_THREADS: u16 = 2;
 // Fraction of the node's logical cores used for worker threads when no explicit CPU limit is set.
@@ -350,6 +351,7 @@ pub struct Config {
 
     // path to CRL file; if set, enables CRL checking
     pub crl_path: Option<PathBuf>,
+    pub workload_trust_bundle_path: Option<PathBuf>,
     pub enable_enhanced_baggage: bool,
 }
 
@@ -975,6 +977,10 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         ztunnel_workload,
         ipv6_enabled,
 
+        workload_trust_bundle_path: env::var(WORKLOAD_TRUST_BUNDLE_PATH)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
         crl_path: env::var(CRL_PATH)
             .ok()
             .filter(|s| !s.is_empty())

@@ -20,6 +20,7 @@ mod lib;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
 pub mod revocation;
+pub mod trust_bundle;
 mod workload;
 
 use std::sync::Arc;
